@@ -1,0 +1,359 @@
+from dataclasses import replace
+
+import torch
+from loguru import logger
+
+from lightx2v.models.networks.minimax_h3.packing import (
+    AUDIO_CHANNELS,
+    KEYFRAME_NOISE_AUG,
+    MiniMaxH3PackedSequence,
+    audio_latent_num_frames,
+    build_packed_sequence,
+    build_row_timesteps,
+    patchify_video_latents,
+    validate_t2av_geometry,
+    video_latent_num_frames,
+)
+from lightx2v.models.networks.minimax_h3.packing_ref2av import build_ref2av_packed_sequence
+from lightx2v.models.schedulers.minimax_h3.resampling import flow_predict_clean, flow_renoise, validate_draft_steps, validate_resample_start_step, validate_source_latents
+from lightx2v.models.schedulers.scheduler import BaseScheduler
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+
+def _make_schedule(infer_steps: int, shift: float, device) -> tuple[torch.Tensor, torch.Tensor]:
+    if infer_steps < 1:
+        raise ValueError(f"MiniMax-H3 infer_steps must be at least 1, got {infer_steps}")
+    base = torch.linspace(1.0, 0.0, infer_steps + 1, dtype=torch.float32, device="cpu")
+    sigmas = shift * base / (1.0 + (shift - 1.0) * base)
+    sigmas = torch.unique_consecutive(sigmas).to(device)
+    return sigmas, 1.0 - sigmas[:-1]
+
+
+H3_SIGMA_SCHEDULES = ("linear", "beta")
+
+
+def time_shift_sigma(sigma: torch.Tensor, from_shift: float, to_shift: float) -> torch.Tensor:
+    """Map a sigma of one flow shift to the other through the shared base grid (ComfyUI comfy/ldm/minimax/model.py)."""
+    base = sigma / (from_shift + sigma * (1.0 - from_shift))
+    return to_shift * base / (1.0 + (to_shift - 1.0) * base)
+
+
+def comfy_beta_sigmas(infer_steps: int, shift: float, alpha: float = 0.6, beta: float = 0.6) -> torch.Tensor:
+    """ComfyUI ``BasicScheduler(scheduler="beta", denoise=1)`` on ``ModelSamplingDiscreteFlow(shift)``."""
+    import numpy as np
+    import scipy.stats
+
+    timesteps, multiplier = 1000, 1000
+    # ModelSamplingDiscreteFlow.set_parameters: sigma((arange(1, T+1) / T) * multiplier) in float32
+    table = ((torch.arange(1, timesteps + 1, 1) / timesteps) * multiplier) / multiplier
+    if shift != 1.0:
+        table = shift * table / (1 + (shift - 1) * table)
+    total_timesteps = len(table) - 1
+    ts = 1 - np.linspace(0, 1, infer_steps, endpoint=False)
+    ts = np.rint(scipy.stats.beta.ppf(ts, alpha, beta) * total_timesteps)
+    sigmas, last_t = [], -1
+    for t in ts:
+        if t != last_t:
+            sigmas.append(float(table[int(t)]))
+        last_t = t
+    sigmas.append(0.0)
+    return torch.tensor(sigmas, dtype=torch.float32)
+
+
+def make_h3_schedules(config, device):
+    """Video and audio ``(sigmas, timesteps)`` for the configured sampling schedule.
+
+    ``h3_sigma_schedule="linear"`` (default) keeps the released schedule: an even base grid
+    shifted per stream.  ``"beta"`` reproduces ComfyUI's beta scheduler, and an explicit
+    ``h3_video_sigmas`` list (decreasing, ending at 0) is used as given.  For these, the audio
+    sigmas follow the video ones through ``time_shift_sigma``, as the ComfyUI H3 model derives its
+    audio timestep from the video sigma.
+    """
+    infer_steps = int(config["infer_steps"])
+    video_shift = float(config.get("video_flow_shift", 12.0))
+    audio_shift = float(config.get("audio_flow_shift", 3.0))
+    mode = config.get("h3_sigma_schedule", "linear")
+    explicit = config.get("h3_video_sigmas")
+    if mode not in H3_SIGMA_SCHEDULES:
+        raise ValueError(f"h3_sigma_schedule must be one of {H3_SIGMA_SCHEDULES}, got {mode!r}")
+    if explicit is None and mode == "linear":
+        return _make_schedule(infer_steps, video_shift, device), _make_schedule(infer_steps, audio_shift, device)
+    if explicit is not None:
+        video_sigmas = torch.tensor([float(value) for value in explicit], dtype=torch.float32)
+    else:
+        video_sigmas = comfy_beta_sigmas(infer_steps, video_shift, float(config.get("h3_beta_alpha", 0.6)), float(config.get("h3_beta_beta", 0.6)))
+    if video_sigmas.ndim != 1 or video_sigmas.numel() < 2 or float(video_sigmas[-1]) != 0.0:
+        raise ValueError(f"MiniMax-H3 video sigmas must be a 1-D list ending at 0, got {video_sigmas.tolist()}")
+    if not bool((video_sigmas[:-1] > video_sigmas[1:]).all()) or float(video_sigmas[0]) > 1.0:
+        raise ValueError(f"MiniMax-H3 video sigmas must be strictly decreasing within (0, 1], got {video_sigmas.tolist()}")
+    if video_sigmas.numel() - 1 != infer_steps:
+        raise ValueError(f"infer_steps={infer_steps} but the sigma schedule has {video_sigmas.numel() - 1} steps: {video_sigmas.tolist()}")
+    audio_sigmas = time_shift_sigma(video_sigmas.double(), video_shift, audio_shift).float()
+    audio_sigmas[-1] = 0.0
+    return (video_sigmas.to(device), 1.0 - video_sigmas[:-1].to(device)), (audio_sigmas.to(device), 1.0 - audio_sigmas[:-1].to(device))
+
+
+def schedule_cache_tag(config) -> str:
+    """Suffix identifying a non-default schedule in cache paths ('' for the released linear one)."""
+    if config.get("h3_video_sigmas") is not None:
+        import hashlib
+
+        values = ",".join(f"{float(value):.8f}" for value in config["h3_video_sigmas"])
+        return "_sigmas" + hashlib.sha1(values.encode()).hexdigest()[:8]
+    if config.get("h3_sigma_schedule", "linear") == "beta":
+        return f"_beta{float(config.get('h3_beta_alpha', 0.6))}_{float(config.get('h3_beta_beta', 0.6))}"
+    return ""
+
+
+def _layout_to_device(layout: MiniMaxH3PackedSequence, device) -> MiniMaxH3PackedSequence:
+    return replace(
+        layout,
+        position_ids=layout.position_ids.to(device=device, dtype=torch.float32),
+        token_tags=layout.token_tags.to(device),
+        video_indices=layout.video_indices.to(device),
+        audio_indices=layout.audio_indices.to(device),
+        text_indices=layout.text_indices.to(device),
+    )
+
+
+class MiniMaxH3Scheduler(BaseScheduler):
+    """Two synchronized MiniMax-H3 data-ward rectified-flow schedules."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.video_shift = float(config.get("video_flow_shift", 12.0))
+        self.audio_shift = float(config.get("audio_flow_shift", 3.0))
+        self.step_update = config.get("h3_step_update", "reference_blend")
+        if self.step_update not in {"reference_blend", "training_euler"}:
+            raise ValueError(f"MiniMax-H3 h3_step_update must be 'reference_blend' or 'training_euler', got {self.step_update!r}")
+        if self.video_shift <= 0 or self.audio_shift <= 0:
+            raise ValueError("MiniMax-H3 flow shifts must be positive")
+        (self.video_sigmas, self.video_timesteps), (self.audio_sigmas, self.audio_timesteps) = make_h3_schedules(config, AI_DEVICE)
+        if self.video_timesteps.numel() != self.audio_timesteps.numel():
+            raise ValueError("video and audio schedules collapsed to different step counts")
+        self.infer_steps = int(self.video_timesteps.numel())
+        self.start_step_index = 0
+        self.draft_steps = None
+        self.video_latents = None
+        self.audio_latents = None
+        self.video_noise_pred = None
+        self.audio_noise_pred = None
+        self.layout = None
+        self.layout_cpu = None
+
+    def prepare(
+        self,
+        seed: int,
+        num_frames: int,
+        height: int,
+        width: int,
+        text_token_tags: torch.Tensor,
+        *,
+        keyframe_anchors: tuple[str, ...] = (),
+        condition_video_latents: list[torch.Tensor] | None = None,
+        condition_audio_latents: list[torch.Tensor] | None = None,
+        references=None,
+        guides=None,
+        source_video_latents: torch.Tensor | None = None,
+        source_audio_latents: torch.Tensor | None = None,
+        resample_start_step: int = 1,
+        draft_steps: int | None = None,
+    ):
+        validate_t2av_geometry(num_frames, height, width)
+        latent_frames = video_latent_num_frames(num_frames)
+        latent_height = height // int(self.config.get("vae_spatial_scale_factor", 16))
+        latent_width = width // int(self.config.get("vae_spatial_scale_factor", 16))
+        num_audio_latents = audio_latent_num_frames(num_frames)
+        patch_size = tuple(self.config.get("patch_size", (1, 2, 2)))
+        self.start_step_index = 0
+        self.draft_steps = validate_draft_steps(draft_steps, self.infer_steps)
+        if self.draft_steps is not None and (source_video_latents is not None or source_audio_latents is not None):
+            raise ValueError("MiniMax-H3 draft_steps cannot be combined with regeneration source latents")
+        if (source_video_latents is None) != (source_audio_latents is None):
+            raise ValueError("MiniMax-H3 regeneration requires both clean video and clean audio latents")
+        if source_video_latents is not None:
+            validate_source_latents(
+                source_video_latents,
+                source_audio_latents,
+                video_shape=(1, int(self.config.get("in_channels", 24)), latent_frames, latent_height, latent_width),
+                audio_shape=(AUDIO_CHANNELS, int(self.config.get("audio_in_channels", 32)), num_audio_latents),
+            )
+            self.start_step_index = validate_resample_start_step(resample_start_step, self.infer_steps)
+            index = self.start_step_index
+            resampling_metadata = {
+                "mode": "suffix",
+                "start_step_index": index,
+                "remaining_steps": self.infer_steps - index,
+                "q": 1.0 - index / self.infer_steps,
+                "video_sigma": float(self.video_sigmas[index]),
+                "audio_sigma": float(self.audio_sigmas[index]),
+                "video_timestep": 1.0 - float(self.video_sigmas[index]),
+                "audio_timestep": 1.0 - float(self.audio_sigmas[index]),
+            }
+            logger.info(f"MiniMax-H3 regeneration schedule: {resampling_metadata}")
+
+        # The released pipeline uses one CPU random stream even when inference
+        # runs on CUDA: float32 video noise first, then channel-major audio.
+        self.generator = torch.Generator(device="cpu").manual_seed(int(seed))
+        condition_video_latents = condition_video_latents or []
+        condition_audio_latents = condition_audio_latents or []
+        condition_video_rows = []
+        for clean in condition_video_latents:
+            noise = torch.randn(clean.shape, generator=self.generator, device="cpu", dtype=torch.float32)
+            clean_rows = patchify_video_latents(clean.float(), patch_size).to(AI_DEVICE)
+            noise_rows = patchify_video_latents(noise.to(AI_DEVICE), patch_size)
+            # Match Diffusers' ``scheduler.scale_noise`` exactly: the
+            # conditioning VAE rows are moved first and mixed on the execution
+            # device, with the scalar represented in the sample dtype.  Doing
+            # this FP32 operation on CPU differs by an ulp on CUDA and that
+            # perturbation is amplified by the 48-layer denoiser.
+            timestep = torch.tensor(KEYFRAME_NOISE_AUG, dtype=clean_rows.dtype, device=clean_rows.device)
+            condition_video_rows.append(timestep * clean_rows + (1.0 - timestep) * noise_rows)
+
+        video_noise = torch.randn(
+            (1, int(self.config.get("in_channels", 24)), latent_frames, latent_height, latent_width),
+            generator=self.generator,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        target_video_rows = patchify_video_latents(video_noise, patch_size).to(AI_DEVICE)
+        if source_video_latents is not None:
+            clean_rows = patchify_video_latents(source_video_latents.float(), patch_size)
+            target_video_rows = flow_renoise(clean_rows, target_video_rows, self.video_sigmas[self.start_step_index])
+        elif float(self.video_sigmas[0]) < 1.0:
+            # A schedule that starts below sigma=1 (custom few-step sigmas): an empty latent is noised
+            # to the first sigma, i.e. sigma0 * noise (ComfyUI CONST.noise_scaling with a zero latent).
+            target_video_rows = target_video_rows * self.video_sigmas[0]
+        self.video_latents = torch.cat(condition_video_rows + [target_video_rows])
+        target_audio_rows = torch.randn(
+            (
+                num_audio_latents * AUDIO_CHANNELS,
+                int(self.config.get("audio_in_channels", 32)),
+            ),
+            generator=self.generator,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        # Preserve the original CPU random stream and stereo channel-major order.
+        if source_audio_latents is not None:
+            clean_rows = source_audio_latents.transpose(1, 2).reshape(-1, source_audio_latents.shape[1])
+            target_audio_rows = flow_renoise(clean_rows, target_audio_rows.to(AI_DEVICE), self.audio_sigmas[self.start_step_index])
+        elif float(self.audio_sigmas[0]) < 1.0:
+            target_audio_rows = target_audio_rows.to(AI_DEVICE) * self.audio_sigmas[0]
+        condition_audio_rows = [latent.transpose(1, 2).reshape(-1, latent.shape[1]).float().to(AI_DEVICE) for latent in condition_audio_latents]
+        self.audio_latents = torch.cat(condition_audio_rows + [target_audio_rows.to(AI_DEVICE)])
+
+        if references is None:
+            self.layout_cpu = build_packed_sequence(text_token_tags.cpu(), latent_frames, latent_height, latent_width, num_audio_latents, patch_size, keyframe_anchors)
+        else:
+            self.layout_cpu = build_ref2av_packed_sequence(text_token_tags.cpu(), references, latent_frames, latent_height, latent_width, num_audio_latents, patch_size, guides=guides)
+        self.layout = _layout_to_device(self.layout_cpu, AI_DEVICE)
+        self.num_frames = num_frames
+        self.height = height
+        self.width = width
+        self.num_latent_frames = latent_frames
+        self.latent_height = latent_height
+        self.latent_width = latent_width
+        self.num_audio_latents = num_audio_latents
+        self.num_condition_video_rows = self.layout_cpu.num_condition_video_rows
+        self.num_condition_audio_rows = self.layout_cpu.num_condition_audio_rows
+        self.step_index = self.start_step_index
+        self.video_noise_pred = None
+        self.audio_noise_pred = None
+
+    def step_pre(self, step_index):
+        self.step_index = int(step_index)
+        video_timestep = float(self.video_timesteps[self.step_index])
+        audio_timestep = float(self.audio_timesteps[self.step_index])
+        unique, inverse = build_row_timesteps(self.layout_cpu, video_timestep, audio_timestep)
+        self.unique_timesteps_cpu = unique
+        self.unique_timesteps = unique.to(AI_DEVICE)
+        self.timestep_indices = inverse.to(AI_DEVICE)
+
+    @staticmethod
+    def _step(sample, model_output, timestep, sigmas, step_index, step_update):
+        sigma = sigmas[step_index].to(device=sample.device, dtype=torch.float32)
+        sigma_next = sigmas[step_index + 1].to(device=sample.device, dtype=torch.float32)
+        if step_update == "training_euler":
+            # Match MiniMaxH3T2AVDmdTrainer.run_back_simulation exactly.
+            return sample.float() + (sigma - sigma_next) * model_output.float()
+        # H3 predicts a data-ward velocity.  Keep the round trip through
+        # timestep separate from the stored sigma grid to match the reference.
+        sigma_from_timestep = 1.0 - timestep.to(device=sample.device, dtype=sample.dtype)
+        denoised = sample + sigma_from_timestep * model_output
+        ratio = sigma_next / sigma
+        return ratio * sample.float() + (1.0 - ratio) * denoised.float()
+
+    def step_post(self):
+        if self.video_noise_pred is None or self.audio_noise_pred is None:
+            raise RuntimeError("MiniMax-H3 transformer did not populate both velocity predictions")
+        condition_video_rows = self.layout.num_condition_video_rows
+        condition_audio_rows = self.layout.num_condition_audio_rows
+        self.video_latents[condition_video_rows:] = self._step(
+            self.video_latents[condition_video_rows:],
+            self.video_noise_pred[condition_video_rows:].float(),
+            self.video_timesteps[self.step_index],
+            self.video_sigmas,
+            self.step_index,
+            self.step_update,
+        )
+        self.audio_latents[condition_audio_rows:] = self._step(
+            self.audio_latents[condition_audio_rows:],
+            self.audio_noise_pred[condition_audio_rows:].float(),
+            self.audio_timesteps[self.step_index],
+            self.audio_sigmas,
+            self.step_index,
+            self.step_update,
+        )
+
+    def project_clean(self):
+        """End a draft prefix using the last evaluated, still pre-update state.
+
+        This replaces step_post at the final prefix step. Applying a regular
+        update first would mix x at sigma_next with velocity at sigma and
+        over-extrapolate. Only target rows are projected; keyframes and Ref2AV
+        image/video/audio reference rows, their layout and timesteps stay fixed.
+        """
+        if self.draft_steps is None or self.step_index != self.draft_steps - 1:
+            raise RuntimeError("MiniMax-H3 clean projection requires the final configured draft prefix step")
+        if self.video_noise_pred is None or self.audio_noise_pred is None:
+            raise RuntimeError("MiniMax-H3 transformer did not populate both velocity predictions")
+        condition_video_rows = self.layout.num_condition_video_rows
+        condition_audio_rows = self.layout.num_condition_audio_rows
+        self.video_latents[condition_video_rows:] = flow_predict_clean(self.video_latents[condition_video_rows:], self.video_noise_pred[condition_video_rows:], self.video_sigmas[self.step_index])
+        self.audio_latents[condition_audio_rows:] = flow_predict_clean(self.audio_latents[condition_audio_rows:], self.audio_noise_pred[condition_audio_rows:], self.audio_sigmas[self.step_index])
+        draft_metadata = {
+            "mode": "prefix_velocity_projection",
+            "formula": "x_clean_hat = x_sigma + sigma * velocity_dataward",
+            "sample_state": "pre_update_at_last_evaluated_step",
+            "is_clean_estimate": True,
+            "draft_steps": self.draft_steps,
+            "original_infer_steps": self.infer_steps,
+            "model_evaluations": self.draft_steps,
+            "last_step_index": self.step_index,
+            "video_sigma": float(self.video_sigmas[self.step_index]),
+            "audio_sigma": float(self.audio_sigmas[self.step_index]),
+            "video_timestep": float(self.video_timesteps[self.step_index]),
+            "audio_timestep": float(self.audio_timesteps[self.step_index]),
+            "original_video_sigmas": self.video_sigmas.detach().cpu().tolist(),
+            "original_audio_sigmas": self.audio_sigmas.detach().cpu().tolist(),
+        }
+        logger.info(f"MiniMax-H3 draft clean estimate: {draft_metadata}")
+
+    def clear(self):
+        self.start_step_index = 0
+        self.step_index = 0
+        self.draft_steps = None
+        for name in (
+            "video_latents",
+            "audio_latents",
+            "video_noise_pred",
+            "audio_noise_pred",
+            "layout",
+            "layout_cpu",
+            "unique_timesteps_cpu",
+            "unique_timesteps",
+            "timestep_indices",
+        ):
+            setattr(self, name, None)
+        self.generator = None
