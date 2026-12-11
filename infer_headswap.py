@@ -15,7 +15,9 @@ three steps of the pipeline live in `headswap/`. Nothing is imported from anothe
 a near pixel-copy of the source (face unchanged), at 2.0 the identity changes, at >= 3.0 it degrades.
 See README.md.
 
-One GPU per run, selected with --gpu (maps to MUSA_VISIBLE_DEVICES).
+One GPU per run, selected with --gpu (maps to CUDA_VISIBLE_DEVICES). The released BF16 DiT is ~62 GB
+and the Qwen3-VL conditioner ~63 GB, so neither fits a 48 GB card: both are streamed block by block
+from pinned host memory (--offload block, the default). See README.md.
 """
 
 import argparse
@@ -29,31 +31,50 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE / "headswap"
 
-DEFAULT_MODEL_PATH = os.environ.get("MODEL_PATH", "/mnt/shanhai-ai/zhouyang/model_weights/MiniMax-H3")
-DEFAULT_QWEN_PATH = os.environ.get(
-    "QWEN_PATH", "/mnt/shanhai-ai/zhouyang/model_weights/Qwen3-VL-4B-Instruct"
-)
-DEFAULT_FFMPEG_DIR = os.environ.get("FFMPEG_BIN", "/mnt/shanhai-ai/conda/miniforge3/envs/qwen4/bin")
+# Checkpoint locations are pinned to absolute paths on purpose: the run must not depend on MODEL_PATH /
+# QWEN_PATH / FFMPEG_BIN left over in the shell from another machine. Change them here if the
+# checkpoints move.
+MODEL_PATH = "/afs-mt/shanhai-ai/zhouyang/model_weights/MiniMax-H3"
+QWEN_PATH = "/afs-mt/shanhai-ai/zhouyang/model_weights/Qwen3-VL-4B-Instruct"
+FFMPEG_DIR = "/opt/conda/bin"
+
+DEFAULT_MODEL_PATH = MODEL_PATH
+DEFAULT_QWEN_PATH = QWEN_PATH
+DEFAULT_FFMPEG_DIR = FFMPEG_DIR
 
 # The sampling recipe this LoRA was evaluated with. Only infer_steps / lora_configs usually change.
+# Residency (cpu_offload / offload_granularity) is overwritten from --offload below.
 CONFIG_TEMPLATE = {
     "infer_steps": 29,
     "num_frames": 243,
     "size": [544, 960],
     "fps": 24,
     "enable_cfg": False,
-    "cpu_offload": False,
-    # AdaLN is computed per step (no offline cache): the cache is a bulk-render optimisation, and it
-    # needs a 1.9 GB directory that has to match the config exactly. Online costs a few percent.
+    # 62 GB of DiT weights do not fit a 48 GB card, so blocks are streamed from pinned host memory
+    # and only two are resident on the device at a time (see --offload).
+    "cpu_offload": True,
+    "offload_granularity": "block",
+    # AdaLN is computed online from each block's own adaln_proj. The offline cache would need
+    # tools/cache_minimax_h3_adaln (not vendored here) plus a 1.9 GB directory keyed by the exact
+    # config; with block offload the online path costs a few percent and needs no extra state.
     "use_adaln_cache": False,
-    "offload_granularity": "model",
+    "allow_online_adaln_offload": True,
+    # The 63 GB Qwen3-VL conditioner is streamed the same way and returns to host memory afterwards.
     "text_encoder_cpu_offload": True,
     "text_encoder_offload_granularity": "block",
+    # Keep the conditioner's host copy as a read-only mapping of the checkpoint instead of re-pinning
+    # 63 GB. Per-tensor cudaHostRegister on this box runs at ~170 MB/s, i.e. ~6 minutes per 63 GB, and
+    # the pinned pages can never be returned to the OS. Pageable tensors load in seconds and stay
+    # reclaimable; the cost is a slower H2D feed for the one encode pass per run, not for sampling.
+    "text_encoder_host_pinned": False,
     "text_encoder_tensor_parallel": False,
+    # The 9.8 GB VAE fits next to two DiT blocks; keeping it resident avoids a reload per request.
     "vae_cpu_offload": False,
     "vae_decode_parallel": False,
-    "attn_type": "flash_attn3",
-    "rms_type": "sgl-kernel",
+    # L40S is sm89: FlashAttention-3 is Hopper-only, flash-attn 2.7.x is the sm80-class backend.
+    "attn_type": "flash_attn2",
+    # sgl-kernel is not installed here; torch.native rms_norm is the F.rms_norm path it falls back to.
+    "rms_type": "torch_native",
     "rope_type": "torch_real_rope",
     "feature_caching": "NoCaching",
     "use_compile": False,
@@ -65,6 +86,20 @@ CONFIG_TEMPLATE = {
     "lora_configs": [],
     "reference_image_resize_mode": "match",
 }
+
+
+def apply_offload(config, mode):
+    """Select DiT residency for the accelerator this run is pinned to."""
+    if mode == "block":
+        config.update(cpu_offload=True, offload_granularity="block", allow_online_adaln_offload=True)
+    elif mode == "model":
+        # Whole transformer on the device during sampling: needs >62 GB free, so only on 80 GB+ cards.
+        config.update(cpu_offload=True, offload_granularity="model", allow_online_adaln_offload=True)
+    elif mode == "none":
+        config.update(cpu_offload=False, offload_granularity="block")
+        config.pop("allow_online_adaln_offload", None)
+    else:
+        sys.exit(f"unknown --offload {mode!r}; expected block, model or none")
 
 
 def slug(text, limit=48):
@@ -97,6 +132,31 @@ def legal_frames(requested, available):
     return n
 
 
+def check_lora(path):
+    """Fail before the 62 GB checkpoint load if the LoRA is truncated or still uploading."""
+    with open(path, "rb") as f:
+        prefix = f.read(8)
+        if len(prefix) < 8:
+            sys.exit(f"{path} is not a safetensors file")
+        header_len = int.from_bytes(prefix, "little")
+        header = json.loads(f.read(header_len))
+    tensors = {k: v for k, v in header.items() if k != "__metadata__"}
+    if not tensors:
+        sys.exit(f"{path} has no tensors")
+    # Offsets are relative to the end of the header, so the file must be at least this long.
+    needed = 8 + header_len + max(v["data_offsets"][1] for v in tensors.values())
+    actual = path.stat().st_size
+    if actual < needed:
+        sys.exit(
+            f"LoRA is incomplete: {path} is {needed - actual} bytes shorter than its "
+            f"{len(tensors)}-tensor header says ({actual} of {needed}); the upload is probably still running"
+        )
+    pairs = sum(1 for key in tensors if key.endswith((".lora.down.weight", ".lora_down.weight")))
+    if pairs != sum(1 for key in tensors if key.endswith((".lora.up.weight", ".lora_up.weight"))):
+        sys.exit(f"LoRA has unpaired down/up factors in {path}")
+    print(f"[lora] {pairs} low-rank pairs, {len(tensors)} tensors, {actual / 2**30:.2f} GiB", flush=True)
+
+
 def run_step(name, script, cmd, log_path, env):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as log:
@@ -122,7 +182,14 @@ def main():
     p.add_argument("--steps", type=int, default=29, help="denoising steps")
     p.add_argument("--num-frames", default="auto", help="'auto' = the clip's frame count, or 17k+5 frames from the start")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--gpu", type=int, default=0, help="one MUSA card index")
+    p.add_argument("--gpu", type=int, default=0, help="one CUDA device index (CUDA_VISIBLE_DEVICES)")
+    p.add_argument(
+        "--offload",
+        choices=["block", "model", "none"],
+        default="block",
+        help="DiT residency: block streams the 62 GB transformer from host memory (default, fits 48 GB); "
+        "model keeps it whole on the device during sampling (>62 GB free needed); none for a fully resident run",
+    )
     p.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     p.add_argument("--qwen-path", default=DEFAULT_QWEN_PATH)
     p.add_argument("--ffmpeg-dir", default=DEFAULT_FFMPEG_DIR, help="directory holding ffmpeg/ffprobe")
@@ -135,6 +202,7 @@ def main():
     lora = Path(args.lora).resolve()
     if not lora.is_file():
         sys.exit(f"missing LoRA: {lora}")
+    check_lora(lora)
     for path in (args.video, args.head_image):
         if not Path(path).is_file():
             sys.exit(f"missing input: {path}")
@@ -164,6 +232,7 @@ def main():
     else:
         config = json.loads(json.dumps(CONFIG_TEMPLATE))
     config["infer_steps"] = args.steps
+    apply_offload(config, args.offload)
     config["lora_configs"] = [
         {"path": str(lora), "strength": float(args.strength), "alpha": float(args.lora_alpha)}
     ]
@@ -172,13 +241,15 @@ def main():
 
     env = dict(os.environ)
     env["PATH"] = f"{args.ffmpeg_dir}:{env.get('PATH', '')}"
-    env["PLATFORM"] = "musa"
-    env["MUSA_VISIBLE_DEVICES"] = str(args.gpu)
+    env["PLATFORM"] = "cuda"
+    env["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     env["TOKENIZERS_PARALLELISM"] = "false"
+    # Leftovers from the MUSA training machine would only confuse the CUDA build.
+    env.pop("MUSA_VISIBLE_DEVICES", None)
+    env.pop("PYTORCH_MUSA_ALLOC_CONF", None)
     # `lightx2v`, `lightx2v_platform` and the step modules all resolve from this directory.
     env["PYTHONPATH"] = os.pathsep.join([str(HERE), str(TOOLS), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
-    env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-    env.setdefault("PYTORCH_MUSA_ALLOC_CONF", "expandable_segments:True")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[run] pair={pair_id} strength={args.strength} steps={args.steps} gpu={args.gpu}", flush=True)
     run_step(

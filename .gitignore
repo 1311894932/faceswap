@@ -5,3 +5,6 @@ __pycache__/
 runs/
 out/
 *.mp4.partial
+# checkpoint binaries: the head-swap LoRA is 5.5 GB, past GitHub's 100 MB file limit.
+# Use Git LFS if it has to be versioned; weights/config.yaml stays tracked.
+weights/*.safetensors

@@ -1,19 +1,22 @@
 #!/bin/bash
-# One head swap. Edit the three paths below, then: bash example.sh
+# One head swap. Edit the paths below (or export VIDEO / HEAD_IMAGE / LORA), then: bash example.sh
 set -euo pipefail
 
-VIDEO=/mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/examples/liu_xing_yu_inputs/videos/easy_0/scene_002.mp4
-HEAD_IMAGE=/mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/examples/liu_xing_yu_inputs/cases_comfyui/_prep/head_refs/easy0_scene002__easy_0.png
-LORA=/mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/output_train/headswap_guide_inv_headw_a0/checkpoint-000001000/pytorch_lora_weights.safetensors
+REPO=$(cd "$(dirname "$0")" && pwd)
+PY=${PY:-$REPO/.venv/bin/python}
 
-export PATH=/mnt/shanhai-ai/conda/miniforge3/envs/zy/bin:$PATH
+# Defaults are the smoke-test pair that runs on this machine out of the box.
+VIDEO=${VIDEO:-/afs-mt/shanhai-ai/zhouyang/test/faceswap/examples/case1/input/input.mp4}
+HEAD_IMAGE=${HEAD_IMAGE:-/afs-mt/shanhai-ai/zhouyang/test/faceswap/examples/case1/input/1.png}
+LORA=${LORA:-$REPO/weights/pytorch_lora_weights.safetensors}
 
-python "$(dirname "$0")/infer_headswap.py" \
+"$PY" "$REPO/infer_headswap.py" \
   --video "$VIDEO" \
   --head-image "$HEAD_IMAGE" \
   --lora "$LORA" \
   --strength 2.0 \
   --steps 29 \
   --seed 42 \
-  --gpu 0 \
+  --gpu "${GPU:-0}" \
+  --offload block \
   --out "${OUT:-/tmp/h3_headswap_standalone}"

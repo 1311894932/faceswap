@@ -5,13 +5,36 @@ import os
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
-import gguf
+try:
+    import gguf
+except ImportError as _gguf_import_error:  # optional: only GGUF-quantized checkpoints need it
+    gguf = None
+    _GGUF_IMPORT_ERROR = _gguf_import_error
+else:
+    _GGUF_IMPORT_ERROR = None
+
 import numpy as np
 import torch
 from loguru import logger
 
 c_float_p = ctypes.POINTER(ctypes.c_float)
-TORCH_COMPATIBLE_QTYPES = (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.BF16)
+
+
+def require_gguf():
+    """Raise if a GGUF checkpoint path was hit in a build without the package."""
+    if gguf is None:
+        raise ImportError(
+            "This path needs the optional `gguf` package (GGUF-quantized checkpoints only); "
+            "install it with `pip install gguf`, or use the safetensors checkpoint."
+        ) from _GGUF_IMPORT_ERROR
+
+
+if gguf is not None:
+    TORCH_COMPATIBLE_QTYPES = (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.BF16)
+else:
+    # Serving a safetensors checkpoint never builds a GGMLTensor, so the only
+    # entry that must survive is None (a plain torch parameter).
+    TORCH_COMPATIBLE_QTYPES = (None,)
 
 
 class GGMLTensor:
@@ -220,6 +243,7 @@ class GGMLTensor:
 def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device: Optional[Union[int, torch.device]] = None):
     import warnings
 
+    require_gguf()
     logger.info(f"Loading gguf-quant dit model from {gguf_path}")
 
     reader = gguf.GGUFReader(gguf_path)
@@ -563,19 +587,22 @@ def dequantize_blocks_Q2_K(blocks, block_size, type_size, dtype=None):
     return qs.reshape((n_blocks, -1))
 
 
-dequantize_functions = {
-    gguf.GGMLQuantizationType.BF16: dequantize_blocks_BF16,
-    gguf.GGMLQuantizationType.Q8_0: dequantize_blocks_Q8_0,
-    gguf.GGMLQuantizationType.Q5_1: dequantize_blocks_Q5_1,
-    gguf.GGMLQuantizationType.Q5_0: dequantize_blocks_Q5_0,
-    gguf.GGMLQuantizationType.Q4_1: dequantize_blocks_Q4_1,
-    gguf.GGMLQuantizationType.Q4_0: dequantize_blocks_Q4_0,
-    gguf.GGMLQuantizationType.Q6_K: dequantize_blocks_Q6_K,
-    gguf.GGMLQuantizationType.Q5_K: dequantize_blocks_Q5_K,
-    gguf.GGMLQuantizationType.Q4_K: dequantize_blocks_Q4_K,
-    gguf.GGMLQuantizationType.Q3_K: dequantize_blocks_Q3_K,
-    gguf.GGMLQuantizationType.Q2_K: dequantize_blocks_Q2_K,
-}
+if gguf is not None:
+    dequantize_functions = {
+        gguf.GGMLQuantizationType.BF16: dequantize_blocks_BF16,
+        gguf.GGMLQuantizationType.Q8_0: dequantize_blocks_Q8_0,
+        gguf.GGMLQuantizationType.Q5_1: dequantize_blocks_Q5_1,
+        gguf.GGMLQuantizationType.Q5_0: dequantize_blocks_Q5_0,
+        gguf.GGMLQuantizationType.Q4_1: dequantize_blocks_Q4_1,
+        gguf.GGMLQuantizationType.Q4_0: dequantize_blocks_Q4_0,
+        gguf.GGMLQuantizationType.Q6_K: dequantize_blocks_Q6_K,
+        gguf.GGMLQuantizationType.Q5_K: dequantize_blocks_Q5_K,
+        gguf.GGMLQuantizationType.Q4_K: dequantize_blocks_Q4_K,
+        gguf.GGMLQuantizationType.Q3_K: dequantize_blocks_Q3_K,
+        gguf.GGMLQuantizationType.Q2_K: dequantize_blocks_Q2_K,
+    }
+else:
+    dequantize_functions = {}
 
 
 try:
@@ -611,12 +638,14 @@ def dequantize_tensor(tensor, dtype=None):
             return dequantize(tensor.to_torch().data, qtype, oshape, dtype=dtype).to(dtype)
         else:
             # this is incredibly slow
+            require_gguf()
             logger.warning(f"Falling back to numpy dequant for qtype: {qtype}")
             new = gguf.quants.dequantize(tensor.cpu().numpy(), qtype)
             return torch.from_numpy(new).to(tensor.device, dtype=dtype)
 
 
 def dequantize(data, qtype, oshape, dtype=None):
+    require_gguf()
     block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
     dequantize_blocks = dequantize_functions[qtype]
 

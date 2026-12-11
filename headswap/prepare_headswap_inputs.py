@@ -39,6 +39,8 @@ QWEN_MAX_PIXELS = 12845056
 def probe_video(path):
     import av
 
+    from lightx2v.utils.pyav_compat import frame_rotation
+
     with av.open(path) as container:
         stream = container.streams.video[0]
         fps = float(stream.average_rate or stream.guessed_rate)
@@ -48,7 +50,7 @@ def probe_video(path):
         width, height = stream.codec_context.width, stream.codec_context.height
         rotation = 0
         for frame in container.decode(stream):
-            rotation = frame.rotation
+            rotation = frame_rotation(frame)
             break
     if round(rotation / 90.0) % 2:
         width, height = height, width

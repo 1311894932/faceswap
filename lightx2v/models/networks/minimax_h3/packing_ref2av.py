@@ -9,6 +9,8 @@ import numpy as np
 import torch
 from PIL import Image
 
+from lightx2v.utils.pyav_compat import frame_rotation
+
 from .packing import (
     AUDIO_CHANNELS,
     AUDIO_TAG,
@@ -148,7 +150,7 @@ def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor
         stream = container.streams.video[0]
         frames, rotation = [], 0.0
         for frame in container.decode(stream):
-            rotation = frame.rotation
+            rotation = frame_rotation(frame)
             frames.append(frame.to_ndarray(format="rgb24"))
         frame_rate = float(stream.average_rate or stream.guessed_rate)
         soundtrack = None

@@ -5,8 +5,38 @@ import time
 from typing import List, Tuple
 
 from loguru import logger
-from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from pydantic import BaseModel
+
+try:
+    from prometheus_client import Counter, Gauge, Histogram, start_http_server
+except ImportError:  # optional: a batch inference run has no metrics endpoint to serve
+    logger.debug("prometheus_client is not installed; metrics are recorded as no-ops")
+
+    class _NoopMetric:
+        """Stands in for a Counter/Gauge/Histogram; profiling only observes into it."""
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def labels(self, *args, **kwargs):
+            return self
+
+        def observe(self, *args, **kwargs):
+            return None
+
+        def inc(self, *args, **kwargs):
+            return None
+
+        def dec(self, *args, **kwargs):
+            return None
+
+        def set(self, *args, **kwargs):
+            return None
+
+    Counter = Gauge = Histogram = _NoopMetric
+
+    def start_http_server(*args, **kwargs):
+        logger.warning("prometheus_client is not installed; the metrics server is disabled")
 
 
 class MetricsConfig(BaseModel):

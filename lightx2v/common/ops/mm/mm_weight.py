@@ -2457,69 +2457,60 @@ class MMWeightGGUFTemplate(MMWeightTemplate):
         return torch.nn.functional.linear(input_tensor, weight, self._get_actual_bias(bias))
 
 
-@MM_WEIGHT_REGISTER("gguf-BF16")
-class MMWeightGGUFBF16(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.BF16
+if gguf is not None:
+    # GGUF-quantized weights are an optional scheme: without the package these
+    # registrations are absent, and selecting one raises a KeyError up front.
+    @MM_WEIGHT_REGISTER("gguf-BF16")
+    class MMWeightGGUFBF16(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.BF16
 
+    @MM_WEIGHT_REGISTER("gguf-Q8_0")
+    class MMWeightGGUFQ80(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q8_0
 
-@MM_WEIGHT_REGISTER("gguf-Q8_0")
-class MMWeightGGUFQ80(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q8_0
+    @MM_WEIGHT_REGISTER("gguf-Q6_K")
+    class MMWeightGGUFQ6K(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q6_K
 
+    @MM_WEIGHT_REGISTER("gguf-Q5_K_S")
+    class MMWeightGGUFQ5KS(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q6_K
 
-@MM_WEIGHT_REGISTER("gguf-Q6_K")
-class MMWeightGGUFQ6K(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q6_K
+    @MM_WEIGHT_REGISTER("gguf-Q5_K_M")
+    class MMWeightGGUFQ5KM(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q6_K
 
+    @MM_WEIGHT_REGISTER("gguf-Q5_1")
+    class MMWeightGGUFQ51(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q5_1
 
-@MM_WEIGHT_REGISTER("gguf-Q5_K_S")
-class MMWeightGGUFQ5KS(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q6_K
+    @MM_WEIGHT_REGISTER("gguf-Q5_0")
+    class MMWeightGGUFQ50(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q5_0
 
+    @MM_WEIGHT_REGISTER("gguf-Q4_K_M")
+    class MMWeightGGUFQ4KM(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q5_0
 
-@MM_WEIGHT_REGISTER("gguf-Q5_K_M")
-class MMWeightGGUFQ5KM(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q6_K
+    @MM_WEIGHT_REGISTER("gguf-Q4_K_S")
+    class MMWeightGGUFQ4KS(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q4_K
 
+    @MM_WEIGHT_REGISTER("gguf-Q4_1")
+    class MMWeightGGUFQ41(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q4_1
 
-@MM_WEIGHT_REGISTER("gguf-Q5_1")
-class MMWeightGGUFQ51(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q5_1
+    @MM_WEIGHT_REGISTER("gguf-Q4_0")
+    class MMWeightGGUFQ40(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q4_0
 
+    @MM_WEIGHT_REGISTER("gguf-Q3_K_M")
+    class MMWeightGGUFQ3KM(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q3_K
 
-@MM_WEIGHT_REGISTER("gguf-Q5_0")
-class MMWeightGGUFQ50(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q5_0
-
-
-@MM_WEIGHT_REGISTER("gguf-Q4_K_M")
-class MMWeightGGUFQ4KM(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q5_0
-
-
-@MM_WEIGHT_REGISTER("gguf-Q4_K_S")
-class MMWeightGGUFQ4KS(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q4_K
-
-
-@MM_WEIGHT_REGISTER("gguf-Q4_1")
-class MMWeightGGUFQ41(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q4_1
-
-
-@MM_WEIGHT_REGISTER("gguf-Q4_0")
-class MMWeightGGUFQ40(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q4_0
-
-
-@MM_WEIGHT_REGISTER("gguf-Q3_K_M")
-class MMWeightGGUFQ3KM(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q3_K
-
-
-@MM_WEIGHT_REGISTER("gguf-Q3_K_S")
-class MMWeightGGUFQ3KS(MMWeightGGUFTemplate):
-    qtype = gguf.GGMLQuantizationType.Q2_K
+    @MM_WEIGHT_REGISTER("gguf-Q3_K_S")
+    class MMWeightGGUFQ3KS(MMWeightGGUFTemplate):
+        qtype = gguf.GGMLQuantizationType.Q2_K
 
 
 @MM_WEIGHT_REGISTER("int4-g128-marlin")

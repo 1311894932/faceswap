@@ -54,6 +54,7 @@ from headswap_prompt import FACE_DETAILS_INSTRUCTION, FACE_DETAILS_SAMPLING, FAC
 from prepare_headswap_inputs import CANVAS_MULTIPLE, fit_canvas, pad_to_canvas, qwen_smart_resize  # noqa: E402
 
 from lightx2v.models.networks.minimax_h3.packing_ref2av import FPS, prepare_guide_frames  # noqa: E402
+from lightx2v.utils.pyav_compat import frame_rotation  # noqa: E402
 
 
 class FaceDescriber:
@@ -89,7 +90,7 @@ def decode_first_frames(path, num_frames):
         rate = stream.average_rate or stream.guessed_rate
         frames, rotation = [], 0.0
         for frame in container.decode(stream):
-            rotation = frame.rotation
+            rotation = frame_rotation(frame)
             frames.append(frame.to_ndarray(format="rgb24"))
             if len(frames) == num_frames:
                 break
