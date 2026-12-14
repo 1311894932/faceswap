@@ -1,0 +1,126 @@
+# guide_inv head-swap run, from scratch, audio loss off (2026-12-05)
+# --- 2-node continuation (2026-12-07): 2 nodes x 8 S5000 = 16 ranks, resumed from
+# output_train/headswap_guide_inv_headw_a0/checkpoint-000000700. gradient_accumulation_iters 2 -> 1 so an iteration
+# is still 16 x 1 = 16 samples (the same effective batch as the 8-rank x accum-2 run, so the iter counter and
+# max_train_iters stay comparable). Same output_dir on purpose: resume.auto_resume picks checkpoint-000000700 up and
+# the 16-rank run keeps appending to the same checkpoints / train.log. training_state is reshared 8 -> 16 by
+# torch.distributed.checkpoint, which is why resume.allow_world_size_change is on. Only node 0's rank 0 writes.
+# guide_inv head-swap run (2026-12-02): training on the inverse of the BFS data pipeline
+# (LightX2v-Comfyui batch_headswap_musa.sh) -- guide = the head swap it generated (result.mp4 / headswap_24fps.mp4),
+# target = the real video (guide.mp4 / input.mp4), <Picture 1> = the padded head crop of the target's own frame, and the
+# prompt describes that padded image (Qwen3-VL-4B). See headswap_guide_alignment.md section 4.
+# Caches: h3_faceswap/cache_h3data_guide_inv/<dataset>/ (RECIPE=guide_inv, scripts/run_cache.sh; the original 3821
+# pairs) plus h3_faceswap/cache_bgswap6fx_guide_inv/ (the 2064 background-swap pairs, 35% of the mix).
+# Everything else matches configs/h3_ref2va_faceswap_lora_musa_headswap.yaml (base model, lr 1e-5, LoRA rank 256 /
+# alpha 128). Audio rows stay in the sequence (the runner encodes the silent guide soundtrack of the condition video),
+# so the audio loss keeps its weight; the generated audio is discarded at inference.
+model:
+  name: minimax_h3_ref2va
+  pretrained_model_name_or_path: /mnt/shanhai-ai/zhouyang/model_weights/MiniMax-H3
+  transformer_subfolder: transformer_ref
+  running_dtype: bf16
+  latent_dtype: fp32
+  transformer_param_dtype: bf16
+  lora_dtype: fp32
+  local_files_only: true
+  patch_size:
+  - 1
+  - 2
+  - 2
+  video_latent_channels: 24
+  audio_latent_channels: 32
+  vae_spatial_scale_factor: 16
+  video_fps: 24
+  audio_sampling_rate: 32000
+  audio_latents_per_second: 40
+  attention_backend: native
+  capabilities:
+    flow_matching:
+      video_flow_shift: 12.0
+      audio_flow_shift: 3.0
+      video_loss_weight: 1.0
+      audio_loss_weight: 0.0              # 2026-12-05: the guide soundtrack is silence vs the real target audio -> unlearnable (floored ~0.27); audio is discarded at inference
+      # 2026-12-05: weight the target-video loss x5 inside the <Picture 1> head window (2.4x face box,
+      # head_windows.json = pair cache path -> [x0,y0,x1,y1] in canvas px). Head tokens are ~27% of the frame,
+      # so K=5 gives the head ~65% of the video loss without starving the background.
+      head_loss_weight: 5.0
+      head_windows: /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/head_windows.json
+  activation_offload: true
+distributed:
+  backend: auto
+  timeout_minutes: 120                # 2026-12-07: 60 -> 120; cross-node collectives stall longer than local ones when one side's storage hiccups
+  sequence_parallel:
+    enabled: false
+    size: 1
+  fsdp2:
+    enabled: true
+    size: ${oc.env:WORLD_SIZE,1}
+    reshard_after_forward:
+      root_reshard: false
+      block_reshard: true
+    mixed_precision:
+      param_dtype: null
+      reduce_dtype: fp32
+      output_dtype: null
+      cast_forward_inputs: false
+data:
+  train:
+    name: cache_dataset
+    data_path:
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/faceswap_train_same_gender_long_s5/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/faceswap_train_same_gender_s1_headswap1000/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/faceswap_train_same_gender_short_s4/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/faceswap_vsr_side_headswap800/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/headswap_long_s3/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/headswap_long_s4_0/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_h3data_guide_inv/headswap_long_s4_1/cache_data.jsonl
+    - /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/cache_bgswap6fx_guide_inv/cache_data.jsonl
+    prompt_dropout_rate: 0.0
+    num_workers: 2
+    pin_memory: true
+    shuffle: true
+    drop_last: true
+scheduler:
+  num_train_timesteps: 1000
+  timestep_distribution: uniform
+  min_sigma: 0.001
+  max_sigma: 1.0
+  time_shift_settings:
+    do_time_shift: false
+training:
+  method: flow_matching
+  train_type: lora
+  max_train_iters: 10000              # 1 iter = 16 ranks x 1 accumulated batch = 16 samples (same as the 8-rank run); 5885//16=367 iters per epoch -> ~27 epochs
+  gradient_accumulation_iters: 1      # 2026-12-07: was 2 on 8 ranks; 16 ranks x accum 1 keeps the 16-sample batch and the iter numbering
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  lr_scheduler: constant
+  lr_warmup_iters: 10
+  save_every_iters: 100
+  save_total_limit: 50
+  lora:
+    rank: 256
+    alpha: 128
+    target_modules:
+    - to_q
+    - to_k
+    - to_v
+    - to_out.0
+    - ff.net.0.proj
+    - ff.net.2
+  optimizer:
+    learning_rate: 1.0e-05
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    weight_decay: 0.01
+    adam_epsilon: 1.0e-08
+  output_dir: /mnt/shanhai-ai/zhouyang/zy_projects/MiniMax-H3/h3_faceswap/output_train/headswap_guide_inv_headw_a0
+inference:
+  method: none
+  infer_every_iters: null
+logging:
+  rank_zero_only: true
+  train_log_every_iters: 1
+resume:
+  auto_resume: true                   # 2026-12-07: picks up the newest complete checkpoint in output_dir, i.e. checkpoint-000000700
+  allow_world_size_change: true       # 2026-12-07: checkpoint-000000700 has world_size=8, this run is 16; dcp reshards it on load
