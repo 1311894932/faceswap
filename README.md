@@ -2,7 +2,7 @@
 
 Put a chosen identity's head on a source video. One command in, one video out, **no dependency on any
 other checkout**: the LightX2V inference stack is vendored under `lightx2v/`, the three pipeline steps
-under `headswap/`.
+under `tools/minimax_h3_guide/`.
 
 ```bash
 python infer_headswap.py \
@@ -18,13 +18,15 @@ python infer_headswap.py \
 
 ```
 infer_headswap.py        CLI entry point: builds a one-pair manifest + config, runs the three steps
-headswap/                the pipeline steps (unchanged from the training-side tools)
+                         (stands in for scripts/minimax_h3/batch_headswap_musa.sh upstream)
+tools/minimax_h3_guide/  the pipeline steps — same path, same file names as upstream, so `diff -r` works
   batch_headswap_prepare.py   crop/resize source, pad the head reference, write the prompt
   batch_headswap_infer.py     29-step rectified-flow sampling with H3 + the LoRA merged in
   batch_headswap_post.py      mux to 24 fps, write result.mp4 / headswap_24fps.mp4
+  headswap_prompt.py          prompt template + the Qwen3-VL face-description instruction
+  prepare_headswap_inputs.py  canvas fitting / padding helpers imported by the runner
 lightx2v/                vendored inference stack (models, samplers, ops)
 lightx2v_platform/       vendored platform layer (musa)
-tools/cache_minimax_h3_adaln/  builds the AdaLN cache the sampler needs (see below)
 LICENSE                  Apache License 2.0, from the upstream LightX2V project
 ```
 
@@ -56,9 +58,9 @@ the conditioning video; past ~3.0 it breaks rather than swaps. Re-check the wind
 
 No offline AdaLN cache is needed. The sampler computes AdaLN per step (`use_adaln_cache: false` in the
 generated config); the 1.9 GB persistent cache under the training tree is a bulk-render optimisation
-for the data pipeline, not something single-shot inference should depend on. If you ever want it,
-`tools/cache_minimax_h3_adaln/` is kept here, and the cache is keyed by model variant, `infer_steps`
-and the flow shifts, so it has to match the config exactly.
+for the data pipeline, not something single-shot inference should depend on. If you ever want it, the
+builder is `tools/cache_minimax_h3_adaln/` in the upstream tree — it is not vendored here — and the
+cache is keyed by model variant, `infer_steps` and the flow shifts, so it has to match the config.
 
 One GPU per run (`--gpu` sets `MUSA_VISIBLE_DEVICES`); two runs can share a node on different cards.
 
@@ -92,6 +94,7 @@ A run is reproducible from its own `meta.json`.
 
 ## Provenance
 
-`lightx2v/`, `lightx2v_platform/` and `tools/cache_minimax_h3_adaln/` are copied verbatim from the
-LightX2V-Comfyui tree (Apache License 2.0, see `LICENSE`). `headswap/` is the head-swap pipeline from
-the same tree. Keep the license and a note of the upstream commit when publishing this repository.
+`lightx2v/`, `lightx2v_platform/` and `tools/minimax_h3_guide/` are copied verbatim from the
+LightX2V-Comfyui tree (Apache License 2.0, see `LICENSE`); the vendored files can be checked with a
+plain `diff -r` against that tree. Keep the license and a note of the upstream commit when publishing
+this repository.

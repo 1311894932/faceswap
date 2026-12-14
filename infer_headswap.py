@@ -5,7 +5,8 @@
         --lora ckpt-000001000/pytorch_lora_weights.safetensors --out runs/example
 
 Everything runs from this directory: `lightx2v/` and `lightx2v_platform/` are vendored here, and the
-three steps of the pipeline live in `headswap/`. Nothing is imported from another checkout.
+three steps of the pipeline live in `tools/minimax_h3_guide/` (the same path and file names as in the
+upstream LightX2v-Comfyui tree). Nothing is imported from another checkout.
 
     prepare  crop/resize the source video, pad the head reference, write the conditioning prompt
     infer    29-step rectified-flow sampling with the H3 transformer + the LoRA merged in
@@ -27,7 +28,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TOOLS = HERE / "headswap"
+TOOLS = HERE / "tools" / "minimax_h3_guide"
 
 DEFAULT_MODEL_PATH = os.environ.get("MODEL_PATH", "/mnt/shanhai-ai/zhouyang/model_weights/MiniMax-H3")
 DEFAULT_QWEN_PATH = os.environ.get(
